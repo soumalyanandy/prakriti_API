@@ -2783,7 +2783,20 @@ const sendEmail = (params) => {
       transporter.sendMail(mailOptions, function (error, info) {
         if (error) {
           addLog("mail error: " + error.toString());
-          reject(false);
+          /*
+           * Reject with the real error, not `false`. Callers log what they
+           * catch, so a bare `false` left them writing "sending failed - false"
+           * and hid the actual cause - e.g. Gmail answering 534 5.7.9
+           * WebLoginRequired because the sending account had been locked out
+           * of SMTP sign-in. The response code is what tells an operator
+           * whether to fix credentials, the account, or the network.
+           */
+          const reason = new Error(
+            error.response ? `${error.code}: ${error.response}` : error.toString(),
+          );
+          reason.code = error.code;
+          reason.responseCode = error.responseCode;
+          reject(reason);
         } else {
           resolve(true);
         }
