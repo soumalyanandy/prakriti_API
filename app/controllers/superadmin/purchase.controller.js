@@ -42,6 +42,7 @@ const {
   getPurchaseProductsUser,
   getRoleId,
   paymentNeedsApproval,
+  liveSaleAmounts,
 } = require("@library/common");
 const { getPaginationOptions } = require("@helpers/paginator");
 const {
@@ -208,6 +209,23 @@ exports.index = async (req, res) => {
   })
     .then(async (data) => {
       compactLog("data.count : ", data.count);
+      /* current=1: a purchase made from a sale shows that sale's figures at
+         today's gold rate - the same Total / Due the seller sees for it */
+      if (["1", "true"].includes(String(req.query.current))) {
+        const saleIds = data.rows.map((p) => p.sale_id).filter(Boolean);
+        if (saleIds.length) {
+          const sales = await db.sales.findAll({
+            attributes: { exclude: ["req_data"] },
+            where: { id: { [Op.in]: saleIds } },
+          });
+          const live = await liveSaleAmounts(sales);
+          for (const purchase of data.rows) {
+            const amounts = live.get(purchase.sale_id);
+            if (!amounts) continue;
+            for (const key in amounts) purchase.setDataValue(key, amounts[key]);
+          }
+        }
+      }
       let result = {
         items: await PurchaseListCollection(data.rows, load_payments),
         total: data.count,
@@ -3142,6 +3160,21 @@ exports.view = async (req, res) => {
     );
     req_data = JSON.parse(req_data); */
 
+    /* current=1: a purchase made from a sale shows that sale's Total / Due
+       at today's gold rate - what Pay Now settles against (payment.store
+       re-values the sale first when paid with at_current_rate) */
+    if (["1", "true"].includes(String(req.query.current)) && purchase.sale_id) {
+      const sale = await db.sales.findOne({
+        attributes: { exclude: ["req_data"] },
+        where: { id: purchase.sale_id },
+      });
+      const live = sale ? (await liveSaleAmounts([sale])).get(sale.id) : null;
+      if (live) {
+        purchase.setDataValue("total_payable", live.total_payable);
+        purchase.setDataValue("due_amount", live.due_amount);
+      }
+    }
+
     res.send(
       formatResponse(PurchaseViewCollection(purchase), "Purchase details"),
     );
@@ -4399,6 +4432,7 @@ exports.downloadInvoiceInfo = async (req, res) => {
     where: {
       table_type: "purchase",
       table_id: req.params.id,
+      status: "success", // pending/failed payments stay off the invoice
     },
     include: [
       {
@@ -5076,7 +5110,6 @@ exports.downloadInvoiceInfo = async (req, res) => {
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 38px; padding: 5px 3px;">Unit</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 50px; padding: 5px 3px;">Rate</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 600; border: 1px solid #ffffff; width: 65px; padding: 5px 3px;"><b>Making<br/>Charge</b></th>
-                                      <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 48px; padding: 5px 3px;">Tax<br/>%</th>
                                       <th rowspan="2" style="text-align: center; color: #fff; font-size: 11px; font-weight: 400; border: 1px solid #ffffff; width: 75px; padding: 5px 3px;">Amount (₹)</th>
                                   </tr>
                                   <tr style="background-color: #1E2757;">
@@ -5091,6 +5124,8 @@ exports.downloadInvoiceInfo = async (req, res) => {
     let totalTaxableAmt = 0;
     let totalMakingCharge = 0;
     let totalTax = 0;
+    let totalMaterialTax = 0;
+    let taxPercentSet = new Set();
 
     if (purchaseData.products) {
       purchaseData.products.forEach((product) => {
@@ -5118,6 +5153,7 @@ exports.downloadInvoiceInfo = async (req, res) => {
       let taxPercent = parseFloat(item.tax) || 0;
       totalTaxableAmt += taxableAmt;
       totalTax += (taxableAmt * taxPercent) / 100;
+      taxPercentSet.add(taxPercent);
       item.material.forEach((mat) => {
         const key = mat.name;
         if (!materialTotals[key]) {
@@ -5126,12 +5162,20 @@ exports.downloadInvoiceInfo = async (req, res) => {
             unit: mat.unit,
             rate: parseFloat(mat.rate) || 0,
             amount: 0,
+            tax: 0,
+            taxPercents: new Set(),
             isGold: key.toLowerCase().includes("gold"),
           };
         }
+        const matAmount =
+          mat.material_cost != null /* after the discount */
+            ? parseFloat(mat.material_cost) || 0
+            : (parseFloat(mat.weight) || 0) * (parseFloat(mat.rate) || 0);
         materialTotals[key].weight += parseFloat(mat.weight) || 0;
-        materialTotals[key].amount +=
-          (parseFloat(mat.weight) || 0) * (parseFloat(mat.rate) || 0);
+        materialTotals[key].amount += matAmount;
+        materialTotals[key].tax += (matAmount * taxPercent) / 100;
+        materialTotals[key].taxPercents.add(taxPercent);
+        totalMaterialTax += (matAmount * taxPercent) / 100;
       });
 
       let materialNames = item.material.map((itm) => itm.name).join("<br/>");
@@ -5140,7 +5184,7 @@ exports.downloadInvoiceInfo = async (req, res) => {
         .join("<br/>");
       let materialUnits = item.material.map((itm) => itm.unit).join("<br/>");
       let materialRates = item.material
-        .map((itm) => parseFloat(itm.rate).toFixed(2))
+        .map((itm) => /* rate after discount, so it matches the amount charged */ (itm.material_cost != null && parseFloat(itm.weight) ? parseFloat(itm.material_cost) / parseFloat(itm.weight) : parseFloat(itm.rate)).toFixed(2))
         .join("<br/>");
       let bgTrColor = i % 2 == 0 ? "#f5f5f5" : "#ffffff";
       let slNo = i + 1 <= 9 ? "0" + (i + 1) : i + 1;
@@ -5157,19 +5201,18 @@ exports.downloadInvoiceInfo = async (req, res) => {
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${materialUnits}</td>
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${materialRates}</td>
                   <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${makingCharge > 0 ? makingCharge.toFixed(2) : "-"}</td>
-                  <td style="text-align: center; font-size: 11px; font-weight: 400; padding: 6px 4px; border: 1px solid #e0e0e0;">${item.tax}%</td>
                   <td style="text-align: right; font-size: 11px; font-weight: 600; padding: 6px 4px; border: 1px solid #e0e0e0; color: #1E2746;">${item.taxableAmount.toFixed(2)}</td>
               </tr>`;
     }
 
     /* Summary rows below the table */
-    html += `<tr><td colspan="12" style="border-bottom: none; padding: 4px;"></td></tr>`;
+    html += `<tr><td colspan="11" style="border-bottom: none; padding: 4px;"></td></tr>`;
 
     /* Total Gross Weight */
     html += `<tr>
-                <td colspan="5" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; border-bottom: 1px solid #e0e0e0;">Total Gross Weight (GW)</td>
-                <td colspan="2" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #e0e0e0;">${totalGrossWeight.toFixed(3)} gm</td>
-                <td colspan="5" style="border-bottom: 1px solid #e0e0e0;"></td>
+                <td colspan="3" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; border-bottom: 1px solid #e0e0e0;">Total Gross Weight (GW)</td>
+                <td colspan="2" style="font-size: 12px; font-weight: 600; color: #1E2746; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #e0e0e0;">${totalGrossWeight.toFixed(3)} gm</td>
+                <td colspan="6" style="border-bottom: 1px solid #e0e0e0;"></td>
             </tr>`;
 
     /* Material-wise totals (gold first) */
@@ -5183,28 +5226,62 @@ exports.downloadInvoiceInfo = async (req, res) => {
       let isGold = name.toLowerCase().includes("gold");
       let fontWeight = isGold ? "600" : "400";
       let fontColor = isGold ? "#1E2746" : "#555";
+      let matTaxPct =
+        data.taxPercents.size === 1 ? `x ${[...data.taxPercents][0]}%` : "";
       html += `<tr>
-                  <td colspan="4" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; border-bottom: 1px solid #eeeeee;">${name}</td>
+                  <td colspan="3" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; border-bottom: 1px solid #eeeeee;">${name}</td>
                   <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${data.weight.toFixed(3)} ${data.unit}</td>
-                  <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">x ${data.rate.toFixed(2)}</td>
+                  <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">x ${(data.weight ? data.amount / data.weight : data.rate).toFixed(2)}</td>
                   <td colspan="2" style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${data.amount.toFixed(2)}</td>
-                  <td colspan="2" style="border-bottom: 1px solid #eeeeee;"></td>
+                  <td style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: center; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${matTaxPct}</td>
+                  <td style="font-size: 12px; font-weight: ${fontWeight}; color: ${fontColor}; padding: 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #eeeeee;">${(data.amount + data.tax).toFixed(2)}</td>
               </tr>`;
     }
 
-    /* Making Charge */
+    /* Making Charge — its tax is the remainder once material tax is out, so
+       the rows always add up to the totals below. The x N% label only shows
+       when every item shares one rate. */
+    let makingChargeTax = totalTax - totalMaterialTax;
     if (totalMakingCharge > 0) {
+      let makingTaxPct =
+        taxPercentSet.size === 1 ? `x ${[...taxPercentSet][0]}%` : "";
       html += `<tr>
-                  <td colspan="8" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Making Charge</td>
+                  <td colspan="7" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Making Charge</td>
                   <td colspan="2" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${totalMakingCharge.toFixed(2)}</td>
-                  <td colspan="2"></td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: center; white-space: nowrap;">${makingTaxPct}</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${(totalMakingCharge + makingChargeTax).toFixed(2)}</td>
               </tr>`;
     }
 
-    /* Taxable Amount total */
+    /* Report Charge - right after the making charge, and part of the taxable amount */
+    const summaryReportQty = purchaseData.sale
+      ? parseInt(purchaseData.sale.report_qty) || 0
+      : 0;
+    const summaryReportRate = purchaseData.sale
+      ? parseFloat(purchaseData.sale.report_charge) || 0
+      : 0;
+    const summaryReportTaxPct = purchaseData.sale
+      ? parseFloat(purchaseData.sale.report_tax_percentage) || 0
+      : 0;
+    const summaryReportAmt = summaryReportQty * summaryReportRate;
+    const summaryReportTax = (summaryReportAmt * summaryReportTaxPct) / 100;
+    if (summaryReportAmt > 0) {
+      html += `<tr>
+                  <td colspan="7" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px;">Report Charge (${summaryReportQty} pcs x ${summaryReportRate.toFixed(2)})</td>
+                  <td colspan="2" style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${summaryReportAmt.toFixed(2)}</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: center; white-space: nowrap;">x ${summaryReportTaxPct}%</td>
+                  <td style="font-size: 12px; font-weight: 700; color: #555; padding: 4px; text-align: right; white-space: nowrap;">${(summaryReportAmt + summaryReportTax).toFixed(2)}</td>
+              </tr>`;
+    }
+
+    /* Total: net in the amount column, gross in the with-tax column */
+    const totalBeforeTax = totalTaxableAmt + summaryReportAmt;
+    const totalTaxAll = totalTax + summaryReportTax;
     html += `<tr style="border: none;">
-                <td colspan="9" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 4px 4px 2px; border-top: 2px solid #90caf9; border-bottom: none;">Taxable Amt.</td>
-                <td colspan="3" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; padding: 4px 4px 2px; border-top: 2px solid #90caf9; border-bottom: none;">${totalTaxableAmt.toFixed(2)}</td>
+                <td colspan="7" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">Total</td>
+                <td colspan="2" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${totalBeforeTax.toFixed(2)}</td>
+                <td style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${totalTaxAll.toFixed(2)}</td>
+                <td style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; white-space: nowrap; padding: 4px; border-top: 2px solid #90caf9; border-bottom: none;">${(totalBeforeTax + totalTaxAll).toFixed(2)}</td>
             </tr>`;
 
     let receive_metal = 0;
@@ -5222,27 +5299,11 @@ exports.downloadInvoiceInfo = async (req, res) => {
         (parseFloat(fine_metals) * parseFloat(purity18K.value)) / 100;
     }
 
-    let rest_metal = fine_metals - receive_metal;
+    /* rounded to the 2 decimals it prints with, and -0 made 0: a fully paid
+       invoice left a rounding crumb (e.g. -0.0004) that printed as "-0.00" */
+    let rest_metal =
+      Math.round((fine_metals - receive_metal) * 100) / 100 + 0;
 
-    let totalReportCharge = 0;
-    let taxOnReportCharge = 0;
-    if (purchaseData.sale) {
-      totalReportCharge =
-        parseInt(purchaseData.sale.report_qty) *
-        parseFloat(purchaseData.sale.report_charge);
-      taxOnReportCharge =
-        (totalReportCharge *
-          parseFloat(purchaseData.sale.report_tax_percentage)) /
-        100;
-    }
-
-    if (purchaseData.sale && purchaseData.sale.report_qty > 0) {
-      html += `<tr style="border: none;">
-                  <td colspan="2" style="font-size: 13px; font-weight: 700; color: #1E2746; padding: 2px 4px; border: none;">Report Charges (${parseFloat(purchaseData.sale.report_tax_percentage).toFixed(0)}%)</td>
-                  <td colspan="6" style="font-size: 12px; color: #555; padding: 2px 4px; border: none;">${purchaseData.sale.report_qty} Pics x ${parseFloat(purchaseData.sale.report_charge).toFixed(2)} =</td>
-                  <td colspan="4" style="font-size: 13px; font-weight: 700; color: #1E2746; text-align: right; padding: 2px 4px; border: none;">${totalReportCharge.toFixed(2)}</td>
-              </tr>`;
-    }
 
     if (metalExists) {
       metalHtml = `<table cellspacing="0" cellpadding="0" width="100%" style="border-collapse: collapse;">`;
@@ -5288,7 +5349,7 @@ exports.downloadInvoiceInfo = async (req, res) => {
                     <td style="font-size: 12px;">${payments[i].payment_date}</td>
                     <td style="font-size: 12px;">${payments[i].payment_mode}</td>
                     <td style="font-size: 12px;">${payments[i].notes}</td>
-                    <td style="font-size: 12px;">${payments[i].amount}${payments[i].payment_mode.toLowerCase() == "metal" && payments[i].weight ? " (" + payments[i].weight + (payments[i].metal_rate ? " @ " + payments[i].metal_rate + "/GM" : "") + ")" : ""}</td>
+                    <td style="font-size: 12px;">${payments[i].amount}${payments[i].metal_detail ? " (" + payments[i].metal_detail + ")" : ""}</td>
                 </tr>`;
     }
     html += `</table>`;
@@ -6380,6 +6441,7 @@ exports.downloadInvoiceItemDetails = async (req, res) => {
     where: {
       table_type: "purchase",
       table_id: req.params.id,
+      status: "success", // pending/failed payments stay off the invoice
     },
     include: [
       {

@@ -633,6 +633,76 @@ const getLiveGoldRate = async () => {
   return goldRateInFlight;
 };
 
+/**
+ * A sale's money figures at today's gold rate, for pages that show "current"
+ * values. Returns Map(sale id -> { bill_amount, total_payable, due_amount }).
+ *
+ * The same figures the current-rate invoice prints (heldAtLiveRate):
+ *   bill_amount   - the pieces the customer still holds, at today's rate,
+ *                   with their report charge, less the cash discount;
+ *                   returned pieces are not billed at all
+ *   total_payable - bill_amount
+ *   due_amount    - bill_amount - paid_amount, never below zero
+ * return_amount (what was credited) and paid_amount never move; the return
+ * is already out of the bill, so it is not taken off a second time.
+ * The sales passed in need their stored money columns (taxable_amount, the
+ * GST split, total_amount, discount, paid_amount, report_*). Nothing is
+ * persisted. Sales are returned unchanged when the feed has no rate.
+ */
+const liveSaleAmounts = async (sales) => {
+  const result = new Map();
+  if (!sales.length) return result;
+  const liveRates = await getLiveGoldRate();
+  if (!(liveRates && liveRates.rate > 0)) return result;
+
+  const { heldAtLiveRate } = require("@library/liveInvoicePricing");
+  const products = await SaleProductModel.findAll({
+    where: { sale_id: { [Op.in]: sales.map((s) => s.id) } },
+    include: [
+      {
+        model: SaleProductMaterialModel,
+        as: "saleMaterials",
+        separate: true,
+        include: [
+          { model: MaterialModel, as: "material" },
+          { model: PurityModel, as: "purity" },
+          { model: UnitModel, as: "unit" },
+        ],
+      },
+    ],
+  });
+
+  const keys = [
+    "taxable_amount", "cgst_tax", "sgst_tax", "igst_tax", "total_amount",
+    "discount", "paid_amount", "report_qty", "report_charge",
+    "report_tax_percentage",
+  ];
+  for (const sale of sales) {
+    /* a fully paid invoice is settled at the amount it was paid - today's
+       rate must not reopen it with a fresh due */
+    if (sale.status === "paid") {
+      result.set(sale.id, {
+        bill_amount: sale.bill_amount,
+        total_payable: sale.total_payable,
+        due_amount: sale.due_amount,
+      });
+      continue;
+    }
+    const saleProducts = products.filter((p) => p.sale_id === sale.id);
+    if (!saleProducts.length) continue;
+    /* a plain stand-in, so the caller's sale instance is never touched */
+    const standIn = { saleProducts };
+    for (const k of keys) standIn[k] = sale[k];
+    heldAtLiveRate(standIn, liveRates);
+    result.set(sale.id, {
+      bill_amount: standIn.bill_amount,
+      total_payable: standIn.total_payable,
+      due_amount: standIn.due_amount,
+    });
+  }
+  return result;
+};
+
 const isGoldMaterial = (material) =>
   !!material && /gold/i.test(material.name || "");
 
@@ -2315,7 +2385,9 @@ const updateWalletRemainingBalance = async (userId, paymenId, payment_type) => {
       running += (row.type === "credit" ? 1 : -1) * parseFloat(row.amount);
     }
     const value = priceFormat(running);
-    if (Math.abs(parseFloat(row.remaining_balance) - value) >= 0.005) {
+    const stored = parseFloat(row.remaining_balance);
+    // a freshly created row has a NULL balance; NaN compares false, so test it explicitly
+    if (isNaN(stored) || Math.abs(stored - value) >= 0.005) {
       await PaymentModel.update(
         { remaining_balance: value },
         { where: { id: row.id } },
@@ -2659,6 +2731,112 @@ const sendNotification = async (type, req, params, userId) => {
       req.pusher.trigger("Prakriti_channel", `${i}-notification`, notification);
     }
   }
+};
+
+/**
+ * The people whose expenses an admin reviews: its own sales executives - the
+ * ones under its own distributors and the ones it owns directly - plus itself.
+ *
+ * Deliberately the same set the sales executive list shows that admin, so the
+ * expense list and the filter above it cannot disagree about who exists.
+ */
+const getAdminTeamUserIds = async (adminId) => {
+  const distributorIds = await getAdminOwnDistributorIds(adminId);
+  const salesExecutives = await UserModel.findAll({
+    attributes: ["id"],
+    where: {
+      role_id: getRoleId("sales_executive"),
+      parent_id: { [Op.in]: [...distributorIds, adminId] },
+    },
+    raw: true,
+  });
+  return [...new Set([adminId, ...arrayColumn(salesExecutives, "id")])];
+};
+
+/*
+ * Orders an SE (or a set of SEs) answers for: orders with them as the order's
+ * SE, orders they placed, and - for orders saved without an SE - orders from
+ * the retailers under them (a retailer's parent_id is its SE).
+ */
+/*
+ * The admin who handles an order, or null when the super admin does. In order:
+ *   1. the order's SE - the one chosen, else the SE who placed it, else (saved
+ *      without one) the ordering retailer's own SE - and that SE's admin,
+ *      directly or through the distributor above the SE
+ *   2. else a distributor the order is addressed to, and that distributor's admin
+ * A customer order with neither stays with the super admin.
+ */
+/* the handler rule over an in-memory users map (id -> {role_id, parent_id}) */
+const handlerAdminFromUsers = (order, users) => {
+  const role = (id) => (users.get(id) || {}).role_id;
+  const adminAbove = (id) => {
+    let u = users.get(id);
+    for (let hop = 0; u && hop < 3; hop++) {
+      if (u.role_id == getRoleId("admin")) return u.id;
+      u = users.get(u.parent_id);
+    }
+    return null;
+  };
+  const se = getRoleId("sales_executive");
+  let seId = order.sales_executive_id || null;
+  if (!seId && order.order_by && role(order.order_by) == se) seId = order.order_by;
+  if (!seId && order.user_id && role(order.user_id) == getRoleId("retailer")) {
+    const parentId = (users.get(order.user_id) || {}).parent_id;
+    if (parentId && role(parentId) == se) seId = parentId;
+  }
+  if (seId) return adminAbove(seId);
+  if (order.to_user_id && role(order.to_user_id) == getRoleId("distributor")) {
+    return adminAbove(order.to_user_id);
+  }
+  return null;
+};
+
+const loadUsersMap = async () =>
+  new Map(
+    (
+      await UserModel.findAll({ attributes: ["id", "role_id", "parent_id"], raw: true, paranoid: false })
+    ).map((u) => [u.id, u]),
+  );
+
+const orderHandlingAdminId = async (order) => handlerAdminFromUsers(order, await loadUsersMap());
+
+/* ids of the orders a handler acts on: an admin's id, or null for the super
+   admin (orders no admin handles) - the "My Orders" tab */
+const handledOrderIds = async (handlerAdminId) => {
+  const users = await loadUsersMap();
+  const orders = await db.orders.findAll({
+    attributes: ["id", "sales_executive_id", "order_by", "user_id", "to_user_id"],
+    raw: true,
+  });
+  return orders
+    .filter((o) => (handlerAdminFromUsers(o, users) || null) == (handlerAdminId || null))
+    .map((o) => o.id);
+};
+
+/* whether this requester may act on the order: its admin, or the super admin
+   (and the super admin's managers) when no admin handles it */
+const canManageOrder = async (req, order) => {
+  /* the SE an order is assigned to works it too (e.g. "sale proceed") */
+  if (req.role == getRoleId("sales_executive")) return order.sales_executive_id == req.userId;
+  const adminId = await orderHandlingAdminId(order);
+  if (req.role == getRoleId("admin")) return adminId == req.userId;
+  return !adminId;
+};
+
+const ordersOfSalesExecutivesWhere = async (seIds) => {
+  const retailers = await UserModel.findAll({
+    attributes: ["id"],
+    where: { role_id: getRoleId("retailer"), parent_id: { [Op.in]: seIds } },
+    raw: true,
+  });
+  const retailerIds = arrayColumn(retailers, "id");
+  return [
+    { sales_executive_id: { [Op.in]: seIds } },
+    { order_by: { [Op.in]: seIds } },
+    ...(retailerIds.length
+      ? [{ sales_executive_id: null, user_id: { [Op.in]: retailerIds } }]
+      : []),
+  ];
 };
 
 const getAdminSEWhereCondition = async (distributors, state_id, isIds) => {
@@ -5163,6 +5341,7 @@ module.exports = {
   getCartMaterialPrices,
   getTotalStockPriceByUser,
   getLiveGoldRate,
+  liveSaleAmounts,
   getUserColumnValue,
   getWalletBalance,
   hasWalletFunds,
@@ -5201,6 +5380,11 @@ module.exports = {
   productHaveWishlist,
   getAdminDistributorIds,
   getAdminOwnDistributorIds,
+  getAdminTeamUserIds,
+  ordersOfSalesExecutivesWhere,
+  orderHandlingAdminId,
+  canManageOrder,
+  handledOrderIds,
   getOrderStatusProgress,
   getNotificationLabelByType,
   convertToNotificationGroup,
